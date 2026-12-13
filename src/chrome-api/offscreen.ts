@@ -6,6 +6,7 @@ export default class Offscreen {
     DOM_PARSER: chrome.offscreen.Reason.DOM_PARSER, // access to the DOMParser API
     CLIPBOARD: chrome.offscreen.Reason.CLIPBOARD, // access to the clipboard API
     TESTING: chrome.offscreen.Reason.TESTING, // used for testing purposes
+    WEB_RTC: chrome.offscreen.Reason.WEB_RTC,
     BLOBS: chrome.offscreen.Reason.BLOBS, // access to the Blob API and creating blobs
     LOCAL_STORAGE: chrome.offscreen.Reason.LOCAL_STORAGE, // access to the localStorage API
     GEOLOCATION: chrome.offscreen.Reason.GEOLOCATION, // access to the geolocation API
@@ -47,8 +48,11 @@ export default class Offscreen {
         justification,
         reasons,
       });
-      await Offscreen.creating;
-      Offscreen.creating = null;
+      try {
+        await Offscreen.creating;
+      } finally {
+        Offscreen.creating = null;
+      }
     }
   }
 

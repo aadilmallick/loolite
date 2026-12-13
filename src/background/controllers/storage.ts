@@ -1,17 +1,19 @@
-import { LocalStorage, SyncStorage } from "../../chrome-api/storage";
+import { SyncStorage } from "../../chrome-api/storage";
+import { RecordingSettings } from "../../recording/protocol";
 
-export const appStorage = new SyncStorage({
-  isRecording: false,
-  isRecordingCamera: false,
-  webcamCoordinates: null as { x: number; y: number } | null,
+export const defaultSettings: RecordingSettings = {
+  mic: false,
+  camera: false,
+  audioDeviceId: "",
+  videoDeviceId: "",
   circle: true,
-  size: 200,
-  micPerms: false,
-  cameraPerms: false,
-  videoDeviceId: undefined as string | undefined,
-  audioDeviceId: undefined as string | undefined,
-});
-export const appSettingsStorage = new SyncStorage({});
+  format: "webm",
+  compress: false,
+};
 
-// define static methods here
-export class StorageHandler {}
+export const appStorage = new SyncStorage(defaultSettings);
+
+export async function readSettings() {
+  const stored = await appStorage.getAll();
+  return { ...defaultSettings, ...stored };
+}

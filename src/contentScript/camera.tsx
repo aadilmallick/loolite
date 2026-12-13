@@ -1,292 +1,81 @@
-import {
-  cameraStyleChannel,
-  setAudioDeviceIdChannel,
-  setVideoDeviceIdChannel,
-} from "../background/controllers/messages";
-import { appStorage } from "../background/controllers/storage";
-import { MessagesModel } from "../chrome-api/messages";
-import { CameraRecorder } from "../offscreen/CameraRecorder";
-import { WebAccessibleResources } from "../chrome-api/webAccessibleResources";
-import { NavigatorPermissions } from "../offscreen/NavigatorPermissions";
-import { ToastManager } from "../options/Toast";
-import { BorderGradientModel } from "../utils/BorderGradient";
-import {
-  html,
-  DOM,
-  css,
-  throttle,
-  CSSVariablesManagerWithDefaultData,
-} from "../utils/Dom";
-import { ContentScriptUI } from "../utils/web-components/ContentScriptUI";
+const cameraWorld = globalThis as typeof globalThis & { loolitePreviewToken?: string };
+const token = cameraWorld.loolitePreviewToken;
+delete cameraWorld.loolitePreviewToken;
 
-const manager = new ToastManager({
-  position: "bottom-left",
-});
+if (token) void mountCamera(token);
 
-function lerp(options: {
-  currentPos: { x: number; y: number };
-  targetPos: { x: number; y: number };
-  callback: (currentPos: { x: number; y: number }) => void;
-  lerpFactor?: number;
-}) {
-  const distanceX = options.targetPos.x - options.currentPos.x;
-  const distanceY = options.targetPos.y - options.currentPos.y;
+async function mountCamera(token: string) {
+  document.querySelector("[data-loolite-camera]")?.remove();
+  const stored = await chrome.storage.sync.get({ circle: true, size: 200 });
+  const host = document.createElement("div");
+  host.dataset.looliteCamera = "";
+  host.style.cssText = "all:initial;position:fixed;right:24px;bottom:24px;z-index:2147483647;visibility:hidden";
+  const shadow = host.attachShadow({ mode: "closed" });
+  const style = document.createElement("style");
+  style.textContent = `
+    .bubble {
+      box-sizing: border-box; position: relative; padding: 4px; cursor: grab; touch-action: none;
+      border-radius: ${stored.circle ? "50%" : "18px"};
+      width: min(var(--size), calc(100vw - 24px)); aspect-ratio: ${stored.circle ? "1" : "16 / 9"};
+      background: conic-gradient(from 10deg, #ac96fe, #d884ed, #fa8c9e, #aab5fd, #ac96fe);
+      box-shadow: 0 8px 32px #23184255;
+    }
+    .bubble:active { cursor: grabbing; }
+    iframe { width: 100%; height: 100%; border: 0; display: block; border-radius: inherit; pointer-events: none; }
+  `;
+  const bubble = document.createElement("div");
+  bubble.className = "bubble";
+  bubble.title = "Drag to move. Double-click to resize.";
+  let size = Math.min(600, Math.max(150, Number(stored.size) || 200));
+  bubble.style.setProperty("--size", `${size}px`);
+  const frame = document.createElement("iframe");
+  frame.title = "LooLite camera preview";
+  frame.allow = "autoplay";
+  const frameUrl = chrome.runtime.getURL("video.html");
+  frame.src = `${frameUrl}#${encodeURIComponent(token)}`;
+  bubble.append(frame);
+  shadow.append(style, bubble);
+  document.documentElement.append(host);
 
-  // we need these checks, otherwise loops infinitely
-  if (Math.abs(distanceX) < 1 || Math.abs(distanceY) < 1) return;
-
-  // the smaller the percentage, the slower the animation
-  // right now we are moving half the distance
-  const lerpFactor = options.lerpFactor || 0.5;
-  options.currentPos.x += distanceX * lerpFactor;
-  options.currentPos.y += distanceY * lerpFactor;
-  // set this -> transform: translate(var(--x), var(--y))
-  options.callback(options.currentPos);
-  // recursive requestAnimationFrame
-  requestAnimationFrame(() => lerp(options));
-}
-
-/**
- *
- *
- * When world = MAIN, custom elements is defined, but chrome.runtime is not, but when world = ISOLATED, custom elements is undefined but chrome.runtime is defined
- */
-
-const CONSTANTS = {
-  GROWTH_FACTOR: 50,
-  MAX_SIZE: 600,
-  MIN_SIZE: 150,
-};
-
-async function getStoredCoordinates() {
-  const savedCoordinates = await appStorage.get("webcamCoordinates");
-  console.log("savedCoordinates", savedCoordinates);
-  if (savedCoordinates) {
-    return {
-      ...savedCoordinates,
-      mouseDown: false,
-    };
-  } else {
-    return {
-      x: -1,
-      y: -1,
-      mouseDown: false,
-    };
-  }
-}
-
-async function initCoordinates(iframeContainer: HTMLElement) {
-  const coordinates = await getStoredCoordinates();
-  if (coordinates.x === -1 && coordinates.y === -1) {
-    coordinates.x = iframeContainer.getBoundingClientRect().x;
-    coordinates.y = iframeContainer.getBoundingClientRect().y;
-  }
-  iframeContainer.style.left = `${coordinates.x}px`;
-  iframeContainer.style.top = `${coordinates.y}px`;
-  return coordinates;
-}
-
-function listenToMessages(videoFrame: HTMLElement) {
-  cameraStyleChannel.listen(({ borderColor, borderPreset, glowLevel }) => {
-    console.log("message from cameraStyleChannel", borderColor, borderPreset);
-    if (borderPreset) {
-      if (borderPreset === "none") {
-        const iframeContainer = videoFrame.querySelector(
-          "#camera-iframe-container"
-        ) as HTMLElement;
-        BorderGradientModel.removeStyles(iframeContainer.id);
-      } else {
-        ContentScriptUI.applyGradient(videoFrame, {
-          animatedBorderOptions: {
-            borderPreset: borderPreset,
-            glowLevel: glowLevel || "high",
-          },
-        });
-      }
-    } else if (borderColor) {
-      ContentScriptUI.applyGradient(videoFrame, {
-        borderColor: borderColor,
-      });
+  const listeners = new AbortController();
+  const observer = new MutationObserver(() => {
+    if (!host.isConnected) {
+      listeners.abort();
+      observer.disconnect();
     }
   });
-}
-
-async function create() {
-  const iframeSrc = WebAccessibleResources.getFileURIForContent("video.html");
-  if (!iframeSrc) {
-    manager.danger("iframeSrc is not defined");
-    throw new Error("iframeSrc is not defined");
-  }
-
-  const circleFrame = await appStorage.get("circle");
-  const videoFrame = ContentScriptUI.manualCreation(iframeSrc, {
-    circleFrame: circleFrame,
-  });
-  const iframeContainer = videoFrame.querySelector(
-    "#camera-iframe-container"
-  ) as HTMLElement;
-
-  const controlsContainer = document.createElement("div");
-  controlsContainer.style.position = "absolute";
-  controlsContainer.style.top = "10px";
-  controlsContainer.style.left = "10px";
-  controlsContainer.style.zIndex = "1000";
-
-  const { videoDevices, audioDevices } = await CameraRecorder.getDevices();
-
-  const videoSelect = document.createElement("select");
-  videoDevices.forEach((device) => {
-    const option = document.createElement("option");
-    option.value = device.deviceId;
-    option.text = device.label || `Camera ${videoSelect.options.length + 1}`;
-    videoSelect.appendChild(option);
-  });
-
-  const audioSelect = document.createElement("select");
-  audioDevices.forEach((device) => {
-    const option = document.createElement("option");
-    option.value = device.deviceId;
-    option.text =
-      device.label || `Microphone ${audioSelect.options.length + 1}`;
-    audioSelect.appendChild(option);
-  });
-
-  controlsContainer.appendChild(videoSelect);
-  controlsContainer.appendChild(audioSelect);
-  iframeContainer.appendChild(controlsContainer);
-
-  const storedVideoDeviceId = await appStorage.get("videoDeviceId");
-  if (storedVideoDeviceId) {
-    videoSelect.value = storedVideoDeviceId;
-  }
-
-  const storedAudioDeviceId = await appStorage.get("audioDeviceId");
-  if (storedAudioDeviceId) {
-    audioSelect.value = storedAudioDeviceId;
-  }
-
-  videoSelect.addEventListener("change", async (e) => {
-    const target = e.target as HTMLSelectElement;
-    await appStorage.set("videoDeviceId", target.value);
-    setVideoDeviceIdChannel.sendC2P(target.value);
-  });
-
-  audioSelect.addEventListener("change", async (e) => {
-    const target = e.target as HTMLSelectElement;
-    await appStorage.set("audioDeviceId", target.value);
-    setAudioDeviceIdChannel.sendC2P(target.value);
-  });
-
-  listenToMessages(videoFrame);
-
-  const storedCameraSize = await appStorage.get("size");
-  console.log("storedCameraSize", storedCameraSize);
-  const variablesManager = new CSSVariablesManagerWithDefaultData(
-    iframeContainer,
-    {
-      cameraSize: `${storedCameraSize}px`,
-      size: storedCameraSize,
+  observer.observe(document.documentElement, { childList: true });
+  window.addEventListener("message", (event) => {
+    if (event.source !== frame.contentWindow || event.origin !== frameUrl.slice(0, frameUrl.lastIndexOf("/"))) return;
+    if (event.data?.type === "loolite:overlay-visibility") {
+      host.style.visibility = event.data.visible === true ? "visible" : "hidden";
     }
-  );
-  const coordinates = {
-    x: 0,
-    y: 0,
-    mouseDown: false,
-  };
+  }, { signal: listeners.signal });
 
-  // ! a botched attempt at getting the coordinates from the storage
-  // const coordinates = await getStoredCoordinates();
-  // if (coordinates.x === -1 && coordinates.y === -1) {
-  //   coordinates.x = iframeContainer.getBoundingClientRect().x;
-  //   coordinates.y = iframeContainer.getBoundingClientRect().y;
-  // }
-  // iframeContainer.style.left = `${coordinates.x}px`;
-  // iframeContainer.style.top = `${coordinates.y}px`;
-  // const coordinates = await initCoordinates(iframeContainer);
-  iframeContainer.addEventListener("mousedown", (e) => {
-    console.log("mouse down");
-    coordinates.mouseDown = true;
+  let drag: { pointer: number; dx: number; dy: number } | undefined;
+  function place(left: number, top: number) {
+    const { width, height } = bubble.getBoundingClientRect();
+    host.style.right = host.style.bottom = "auto";
+    host.style.left = `${Math.max(0, Math.min(left, innerWidth - width))}px`;
+    host.style.top = `${Math.max(0, Math.min(top, innerHeight - height))}px`;
+  }
+  bubble.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    const { left, top } = bubble.getBoundingClientRect();
+    drag = { pointer: event.pointerId, dx: event.clientX - left, dy: event.clientY - top };
+    bubble.setPointerCapture(event.pointerId);
   });
-
-  iframeContainer.addEventListener("dblclick", async (e) => {
-    console.log("dblclick");
-    const size = Number(variablesManager.get("size"));
-    let newSize = size + CONSTANTS.GROWTH_FACTOR;
-    if (size >= CONSTANTS.MAX_SIZE || size >= window.innerWidth - 100) {
-      newSize = CONSTANTS.MIN_SIZE;
-    }
-    variablesManager.set("cameraSize", `${newSize}px`);
-    variablesManager.set("size", newSize);
-    await appStorage.set("size", newSize);
+  bubble.addEventListener("pointermove", (event) => {
+    if (drag?.pointer === event.pointerId) place(event.clientX - drag.dx, event.clientY - drag.dy);
   });
-
-  iframeContainer.addEventListener("mouseup", async (e) => {
-    coordinates.mouseDown = false;
-    await appStorage.set("webcamCoordinates", {
-      x: coordinates.x,
-      y: coordinates.y,
-    });
+  bubble.addEventListener("lostpointercapture", () => { drag = undefined; });
+  bubble.addEventListener("dblclick", () => {
+    size = size >= Math.min(600, innerWidth - 100) ? 150 : size + 50;
+    bubble.style.setProperty("--size", `${size}px`);
+    if (host.style.left) place(host.offsetLeft, host.offsetTop);
+    void chrome.storage.sync.set({ size }).catch(console.error);
   });
-
-  document.addEventListener(
-    "mousemove",
-    throttle((e) => {
-      if (coordinates.mouseDown) {
-        coordinates.x = e.clientX;
-        coordinates.y = e.clientY;
-        let newX =
-          coordinates.x -
-          Math.floor(iframeContainer.getBoundingClientRect().width / 2);
-        let newY =
-          coordinates.y -
-          Math.floor(iframeContainer.getBoundingClientRect().height / 2);
-        if (newX < 0) {
-          newX = 0;
-        }
-        if (newY < 0) {
-          newY = 0;
-        }
-        const cameraWidth = Number(variablesManager.get("size"));
-        let cameraHeight = cameraWidth;
-        if (!circleFrame) {
-          // 16/9 aspect ratio
-          cameraHeight = cameraWidth * 0.5625;
-        }
-        if (newX > window.innerWidth - cameraWidth) {
-          newX = window.innerWidth - cameraWidth;
-        }
-        if (newY > window.innerHeight - cameraHeight) {
-          newY = window.innerHeight - cameraHeight;
-        }
-
-        // lerp({
-        //   currentPos: {
-        //     x: iframeContainer.getBoundingClientRect().x,
-        //     y: iframeContainer.getBoundingClientRect().y,
-        //   },
-        //   targetPos: { x: newX, y: newY },
-        //   callback: ({ x, y }) => {
-        //     iframeContainer.style.left = `${x}px`;
-        //     iframeContainer.style.top = `${y}px`;
-        //   },
-        // });
-        iframeContainer.style.left = `${newX}px`;
-        iframeContainer.style.top = `${newY}px`;
-        coordinates.x = newX;
-        coordinates.y = newY;
-      }
-    }, 50)
-  );
+  window.addEventListener("resize", () => {
+    if (host.style.left) place(host.offsetLeft, host.offsetTop);
+  }, { signal: listeners.signal });
 }
-
-if (!document.querySelector("#camera-iframe-container")) {
-  MessagesModel.receivePingFromBackground();
-  create();
-}
-// else {
-//   const iframeContainer = document.querySelector(
-//     "#camera-iframe-container"
-//   ) as HTMLElement;
-//   if (!iframeContainer) throw new Error("iframeContainer is not defined");
-//   const coordinates = await initCoordinates(iframeContainer);
-// }

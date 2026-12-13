@@ -13,7 +13,13 @@
     "default_title": "Loolite: Screen Recorder",
     "default_icon": "icon.png"
   },
-  "permissions": ["activeTab", "offscreen", "storage", "scripting", "tabs"],
+  "permissions": [
+    "activeTab",
+    "offscreen",
+    "storage",
+    "scripting",
+    "tabs"
+  ],
   "options_page": "options.html",
   "background": {
     "service_worker": "background.js",
@@ -21,8 +27,13 @@
   },
   "web_accessible_resources": [
     {
-      "resources": ["camera.html", "camera.js", "video.html", "video.js"],
-      "matches": ["<all_urls>"]
+      "resources": [
+        "video.html"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
     }
-  ]
+  ],
+  "minimum_chrome_version": "120"
 }

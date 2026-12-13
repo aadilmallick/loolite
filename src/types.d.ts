@@ -1,15 +1,3 @@
-interface Window {
-  custom_stream: MediaStream | null;
-}
-
-// interface DocumentPictureInPicture {
-//   // The current Picture-in-Picture window if one is open; otherwise, null.
-//   readonly window: Window | null;
-
-//   // Requests a new Picture-in-Picture window with optional configuration.
-//   requestWindow(options?: PictureInPictureWindowOptions): Promise<Window>;
-// }
-
 interface DocumentPictureInPicture {
   // The current Picture-in-Picture window if one is open; otherwise, null.
   readonly window: Window | null;
