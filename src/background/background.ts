@@ -1,99 +1,132 @@
-import { Runtime } from "../chrome-api/runtime";
-import Tabs from "../chrome-api/tabs";
+import Offscreen from "../chrome-api/offscreen";
 import {
-  canceledRecording,
-  currentlyRecording,
-  logChannel,
-  notCurrentlyRecording,
-} from "./controllers/messages";
-import {
-  BasicColorLogger,
-  getAllScriptableTabs,
-  injectCamera,
-  removeCamera,
-} from "./controllers/scriptingControllers";
+  BackgroundCommand, idleState, isLive, OffscreenCommand, RecorderUpdate, RecordingState,
+  recordingStateKey, remotePath, replyTo,
+} from "../recording/protocol";
+import { injectCamera, removeCamera } from "./controllers/scriptingControllers";
 import { appStorage } from "./controllers/storage";
-import { WebAccessibleResources } from "../chrome-api/webAccessibleResources";
 
-Runtime.onInstall({
-  onAll: async () => {
-    await appStorage.setup();
-    await appStorage.clear();
-    await appStorage.setup();
-    console.log(await appStorage.getAll());
-  },
-});
+const offscreenPath = "offscreen.html";
+const remoteUrl = chrome.runtime.getURL(remotePath);
+const controlPages = new Set(["popup.html", "options.html", remotePath].map((path) => chrome.runtime.getURL(path)));
+const overlayTabs = new Set<number>();
+let starting = false;
+let openingRemote: Promise<void> | undefined;
 
-logChannel.listen(({ message, sender }) => {
-  console.log(`from ${sender}:`, message);
-});
-
-async function onStopRecording() {
-  await Promise.all([
-    appStorage.set("isRecording", false),
-    appStorage.set("isRecordingCamera", false),
-    chrome.action.setBadgeText({ text: "" }),
-  ]);
-  const pinnedTab = (
-    await chrome.tabs.query({
-      pinned: true,
-    })
-  ).filter((tab) => tab.url?.includes(chrome.runtime.id))[0];
-  pinnedTab && (await chrome.tabs.remove(pinnedTab.id!));
+async function ensureOffscreen() {
+  await Offscreen.setupOffscreenDocument({
+    url: offscreenPath,
+    reasons: Offscreen.getReasons(["DISPLAY_MEDIA", "USER_MEDIA", "WEB_RTC", "BLOBS"]),
+    justification: "Record the selected screen and input devices and share a local camera preview with the recording controls.",
+  });
 }
 
-async function onStartRecording(withCamera: boolean) {
-  await Promise.all([
-    appStorage.set("isRecording", true),
-    appStorage.set("isRecordingCamera", withCamera),
-    chrome.action.setBadgeText({ text: "REC" }),
-  ]);
+async function forward(command: OffscreenCommand) {
+  const result = await chrome.runtime.sendMessage({ target: "offscreen", command });
+  if (!result?.ok) throw new Error(result?.error || "The recorder is unavailable.");
+}
 
-  if (withCamera) {
-    // Create the enableCamera.html tab
-    await Tabs.createTab({
-      active: true,
-      pinned: true,
-      url: WebAccessibleResources.getFileURIForProcess("enableCamera.html"),
-    });
+async function openRemote(active: boolean) {
+  if (openingRemote) {
+    await openingRemote;
+    if (!active) return;
+  }
+  openingRemote = (async () => {
+    const [tab] = await chrome.tabs.query({ url: remoteUrl });
+    if (tab?.id !== undefined) {
+      if (active || !tab.pinned) {
+        await chrome.tabs.update(tab.id, active ? { active: true, pinned: true } : { pinned: true });
+      }
+      if (active) await chrome.windows.update(tab.windowId, { focused: true });
+    } else {
+      await chrome.tabs.create({ url: remoteUrl, pinned: true, active });
+    }
+  })();
+  try {
+    await openingRemote;
+  } finally {
+    openingRemote = undefined;
   }
 }
 
-currentlyRecording.listen(({ withCamera }) => {
-  onStartRecording(withCamera);
+async function updateState(state: RecordingState, previous?: RecordingState) {
+  const badge = { idle: "", starting: "…", recording: "REC", paused: "Ⅱ", saving: "…" }[state.phase];
+  await chrome.action.setBadgeText({ text: badge });
+  await chrome.action.setBadgeBackgroundColor({ color: state.phase === "recording" ? "#bf304d" : "#55516b" });
+  if (isLive(state) && previous?.phase === "starting" && state.mode === "screen") {
+    await openRemote(false);
+  }
+  if (!isLive(state) && state.phase !== "starting" && overlayTabs.size) {
+    const tabs = [...overlayTabs];
+    overlayTabs.clear();
+    await Promise.allSettled(tabs.map(removeCamera));
+  }
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  const change = changes[recordingStateKey];
+  if (area === "session" && change) {
+    void updateState(change.newValue ?? idleState, change.oldValue).catch(console.error);
+  }
 });
 
-notCurrentlyRecording.listenAsync(async () => {
-  await onStopRecording();
+chrome.tabs.onRemoved.addListener((tabId) => overlayTabs.delete(tabId));
+
+async function handle(command: BackgroundCommand) {
+  if (command.type === "remote") return openRemote(true);
+  if (command.type === "start") {
+    if (starting) throw new Error("A recording is already starting.");
+    starting = true;
+    try {
+      await ensureOffscreen();
+      await forward(command);
+    } finally {
+      starting = false;
+    }
+    return;
+  }
+  if (!await Offscreen.getOffscreenDocument()) throw new Error("There is no active recording.");
+  if (command.type === "overlay") {
+    const token = command.visible ? crypto.randomUUID() : null;
+    await forward({ type: "authorize-overlay", tabId: command.tabId, token });
+    if (!token) {
+      overlayTabs.delete(command.tabId);
+      await removeCamera(command.tabId);
+      return;
+    }
+    try {
+      await injectCamera(command.tabId, token);
+      overlayTabs.add(command.tabId);
+    } catch (error) {
+      await forward({ type: "authorize-overlay", tabId: command.tabId, token: null });
+      throw error;
+    }
+    return;
+  }
+  await forward(command);
+}
+
+chrome.runtime.onMessage.addListener((message, sender, send) => {
+  if (sender.id !== chrome.runtime.id || !sender.url) return;
+  if (message?.target === "recorder-update" && sender.url === chrome.runtime.getURL(offscreenPath) && !sender.tab) {
+    const update = message.update as RecorderUpdate;
+    const write = update.type === "state"
+      ? chrome.storage.session.set({ [recordingStateKey]: update.state })
+      : appStorage.set(update.key, update.deviceId);
+    replyTo(write, send);
+    return true;
+  }
+  if (message?.target !== "background" || !controlPages.has(sender.url) || (sender.frameId ?? 0) !== 0) return;
+  replyTo(handle(message.command as BackgroundCommand), send);
+  return true;
 });
 
-canceledRecording.listen(() => {
-  onStopRecording();
-});
+async function reconcile() {
+  if (!await Offscreen.getOffscreenDocument() && !starting) {
+    await chrome.storage.session.remove(recordingStateKey);
+    await updateState(idleState);
+  }
+}
 
-Tabs.Events.onTabHighlighted(async ({ tabIds }) => {
-  // const scriptableTabs = await getAllScriptableTabs();
-  // const tabId = tabIds[0];
-  // const tab = await Tabs.getTabById(tabId);
-  // if (!tab.url?.startsWith("http")) return;
-  // if (!scriptableTabs.includes(tabId)) return;
-  // const isRecording = await appStorage.get("isRecording");
-  // const isCameraRecording = await appStorage.get("isRecordingCamera");
-  // console.log("%c current storage", "color: red; font-size: 20px");
-  // console.log(await appStorage.getAll());
-  // isRecording && isCameraRecording && (await injectCamera(tabId));
-});
-
-Tabs.Events.onTabNavigateComplete(async (tabId, tab) => {
-  if (!tab.url?.startsWith("http")) return;
-  console.log("tab navigate complete");
-
-  // const scriptableTabs = await getAllScriptableTabs();
-  // if (!scriptableTabs.includes(tabId)) return;
-
-  // const isRecording = await appStorage.get("isRecording");
-  // const isCameraRecording = await appStorage.get("isRecordingCamera");
-  // console.log("%c current storage", "color: red; font-size: 20px");
-  // console.log(await appStorage.getAll());
-  // isRecording && isCameraRecording && (await injectCamera(tabId));
-});
+chrome.runtime.onStartup.addListener(() => void reconcile().catch(console.error));
+chrome.runtime.onInstalled.addListener(() => void reconcile().catch(console.error));

@@ -12,7 +12,6 @@ module.exports = {
     contentScript: path.resolve("src/contentScript/contentScript.tsx"),
     camera: path.resolve("src/contentScript/camera.tsx"),
     enableCamera: path.resolve("src/pages/enableCamera.tsx"),
-    enableCameraVideo: path.resolve("src/pages/enableCameraVideo.tsx"),
     video: path.resolve("src/contentScript/video.tsx"),
   },
   module: {
@@ -45,6 +44,10 @@ module.exports = {
           from: path.resolve("src/static"),
           to: path.resolve("dist"),
         },
+        {
+          from: path.resolve("node_modules/mediabunny/LICENSE"),
+          to: "licenses/mediabunny.txt",
+        },
       ],
     }),
     ...getHtmlPlugins([
@@ -53,7 +56,6 @@ module.exports = {
       "offscreen",
       "video",
       "enableCamera",
-      "enableCameraVideo",
     ]),
   ],
   output: {
@@ -67,9 +69,7 @@ module.exports = {
           chunk.name !== "contentScript" &&
           chunk.name !== "background" &&
           chunk.name !== "camera" &&
-          chunk.name !== "enableCamera" &&
-          chunk.name !== "enableCameraVideo" &&
-          chunk.name !== "offscreen"
+          chunk.name !== "video"
         );
       },
     },
@@ -80,7 +80,14 @@ function getHtmlPlugins(chunks) {
   return chunks.map(
     (chunk) =>
       new HtmlPlugin({
-        title: "React Extension",
+        title: {
+          popup: "LooLite",
+          options: "LooLite Settings",
+          enableCamera: "LooLite Recording Remote",
+          offscreen: "LooLite Recorder",
+          video: "LooLite Camera",
+        }[chunk],
+        meta: { viewport: "width=device-width, initial-scale=1" },
         filename: `${chunk}.html`,
         chunks: [chunk],
       })

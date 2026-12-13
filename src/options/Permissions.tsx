@@ -1,110 +1,39 @@
-import React, { useEffect, useState } from "react";
-import { appStorage } from "../background/controllers/storage";
-import { CameraRecorder } from "../offscreen/CameraRecorder";
-import { NavigatorPermissions } from "../offscreen/NavigatorPermissions";
-import { ScreenRecorder } from "../offscreen/ScreenRecorder";
-import { ToastManager } from "./Toast";
+import { useEffect, useState } from "react";
+import { DeviceKind } from "../recording/protocol";
+import { Icon } from "../ui/controls";
+import { devicePermission, requestDevice } from "../ui/permissions";
+import { useAction } from "../ui/hooks";
 
-interface PermissionsProps {
-  toast: ToastManager;
+export function Permissions({ action, refresh }: { action: ReturnType<typeof useAction>; refresh: () => void }) {
+  return <div className="permission-list">
+    <Permission kind="camera" action={action} refresh={refresh}/>
+    <Permission kind="mic" action={action} refresh={refresh}/>
+  </div>;
 }
 
-export const Permissions: React.FC<PermissionsProps> = ({ toast }) => {
-  const [micPerms, setMicPerms] = useState(false);
-  const [cameraPerms, setCameraPerms] = useState(false);
-
+function Permission({ kind, action, refresh }: {
+  kind: DeviceKind; action: ReturnType<typeof useAction>; refresh: () => void;
+}) {
+  const [state, setState] = useState<PermissionState | null>(null);
   useEffect(() => {
-    const checkPermissions = async () => {
-      const micPermission = await appStorage.get("micPerms");
-      const cameraPermission = await appStorage.get("cameraPerms");
-      setMicPerms(micPermission);
-      setCameraPerms(cameraPermission);
-    };
-    checkPermissions();
-  }, []);
-
-  const checkCameraPermission = async () => {
-    const permission = await navigator.permissions.query({ name: "camera" });
-    if (permission.state === "granted") {
-      await appStorage.set("cameraPerms", true);
-      setCameraPerms(true);
-      toast.success("Camera permissions granted");
-    } else {
-      const cameraRecorder = new CameraRecorder();
-      const videoDeviceId = await appStorage.get("videoDeviceId");
-      const audioDeviceId = await appStorage.get("audioDeviceId");
-      const success = await cameraRecorder.startVideoRecording({
-        onStop: () => {},
-        videoDeviceId,
-        audioDeviceId,
-      });
-      if (!success) {
-        toast.danger("Camera permissions denied");
-        await appStorage.set("cameraPerms", false);
-        setCameraPerms(false);
-        return;
-      }
-      await cameraRecorder.stopRecording();
-      await appStorage.set("cameraPerms", true);
-      setCameraPerms(true);
-    }
-  };
-
-  const checkMicPermission = async () => {
-    const permission = await navigator.permissions.query({
-      name: "microphone",
-    });
-    if (permission.state === "granted") {
-      await appStorage.set("micPerms", true);
-      setMicPerms(true);
-      toast.success("Mic permissions granted");
-    } else {
-      const screenRecorder = new ScreenRecorder();
-      const success = await screenRecorder.startAudioRecording({
-        onStop: () => {},
-      });
-      if (!success) {
-        toast.danger("mic permissions denied");
-        await appStorage.set("micPerms", false);
-        setMicPerms(false);
-        return;
-      }
-      await screenRecorder.stopRecording();
-      await appStorage.set("micPerms", true);
-      setMicPerms(true);
-    }
-  };
-
-  return (
-    <div className="permissions-container space-y-4" id="perms-container">
-      <div className="permission-item">
-        <label htmlFor="mic-permission" className="permission-label">
-          Enable Mic Permissions
-        </label>
-        <label className="switch">
-          <input
-            type="checkbox"
-            id="mic-permission"
-            checked={micPerms}
-            onChange={checkMicPermission}
-          />
-          <span className="slider round"></span>
-        </label>
-      </div>
-      <div className="permission-item">
-        <label htmlFor="camera-permission" className="permission-label">
-          Enable Camera Permissions
-        </label>
-        <label className="switch">
-          <input
-            type="checkbox"
-            id="camera-permission"
-            checked={cameraPerms}
-            onChange={checkCameraPermission}
-          />
-          <span className="slider round"></span>
-        </label>
-      </div>
-    </div>
-  );
-};
+    const listeners = new AbortController();
+    void devicePermission(kind).then((permission) => {
+      if (listeners.signal.aborted) return;
+      const read = () => setState(permission.state);
+      read();
+      permission.addEventListener("change", read, { signal: listeners.signal });
+    }).catch(console.error);
+    return () => listeners.abort();
+  }, [kind]);
+  const label = kind === "camera" ? "Camera" : "Microphone";
+  return <div className="permission-row">
+    <span className="tile-icon"><Icon name={kind}/></span>
+    <span><strong>{label}</strong><small>{state === "granted" ? "Access allowed" : state === "denied" ? "Blocked in Chrome" : "Permission required"}</small></span>
+    {state !== "granted" && <button className="button button-small" type="button" disabled={action.pending || state === null}
+      onClick={() => void action.run(async () => {
+        await requestDevice(kind);
+        setState((await devicePermission(kind)).state);
+        refresh();
+      })}>Allow {label.toLowerCase()}</button>}
+  </div>;
+}

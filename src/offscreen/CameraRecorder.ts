@@ -1,216 +1,71 @@
-interface StartRecording {
-  onStop?: () => void;
-  onRecordingCanceled?: () => void;
+import { DeviceKind } from "../recording/protocol";
+
+export function stopTracks(stream?: MediaStream) {
+  stream?.getTracks().forEach((track) => track.stop());
 }
 
-class RecordingError extends Error {
-  constructor(message: string, public stream: MediaStream) {
-    super(message);
-    this.name = "RecordingError";
-  }
-
-  log() {
-    console.error(this.name, this.message);
-    console.error("The offending stream", this.stream);
-    console.error(this.stack);
-  }
+function unavailable(error: unknown) {
+  return error instanceof DOMException && ["NotFoundError", "OverconstrainedError"].includes(error.name);
 }
 
-class MicNotEnabledError extends RecordingError {
-  constructor(stream: MediaStream) {
-    super("Mic not enabled", stream);
-    this.name = "MicNotEnabledError";
-  }
-}
+export class MediaInput {
+  private stream?: MediaStream;
+  private deviceId = "";
+  private generation = 0;
 
-export class CameraRecorder {
-  stream?: MediaStream;
-  recorder?: MediaRecorder;
-  url?: string;
+  constructor(private kind: DeviceKind, private changed: (stream?: MediaStream) => void) {}
 
-  static async checkCameraPermission() {
-    const result = await navigator.permissions.query({
-      name: "camera" as PermissionName,
-    });
-    return result.state;
+  get current() {
+    return this.stream?.getTracks().some((track) => track.readyState === "live") ? this.stream : undefined;
   }
 
-  static async getBasicCameraStream({
-    audio = false,
-    videoDeviceId,
-    audioDeviceId,
-  }: {
-    audio: boolean;
-    videoDeviceId?: string;
-    audioDeviceId?: string;
-  }) {
-    const recorderStream = await navigator.mediaDevices.getUserMedia({
-      audio: audio
-        ? {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            deviceId: audioDeviceId ? { exact: audioDeviceId } : undefined,
-          }
-        : false,
-      video: {
-        facingMode: "user",
-        width: { min: 1024, ideal: 1280, max: 1920 },
-        height: { min: 576, ideal: 720, max: 1080 },
-        frameRate: { ideal: 30, max: 30 },
-        aspectRatio: 1.7777777778,
-        deviceId: videoDeviceId ? { exact: videoDeviceId } : undefined,
-      },
-    });
-    return recorderStream;
-  }
-
-  private async getStream({
-    videoDeviceId,
-    audioDeviceId,
-  }: {
-    videoDeviceId?: string;
-    audioDeviceId?: string;
-  } = {}) {
-    const recorderStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        deviceId: audioDeviceId ? { exact: audioDeviceId } : undefined,
-      },
-      video: {
-        deviceId: videoDeviceId ? { exact: videoDeviceId } : undefined,
-      },
-    });
-
-    // if video ends, audio should too.
-    recorderStream.getTracks()[0].addEventListener("ended", async () => {
-      await this.stopRecording();
-    });
-
-    return recorderStream;
-  }
-
-  attachStreamToVideoElement(videoElement: HTMLVideoElement) {
-    if (!this.stream) {
-      throw new Error("No stream to attach to video element");
-    }
-    videoElement.srcObject = this.stream;
-  }
-
-  async startVideoRecording({
-    onStop,
-    onRecordingCanceled,
-    onRecordingFailed,
-    downloadStream,
-    videoDeviceId,
-    audioDeviceId,
-  }: {
-    onStop?: () => void;
-    onRecordingCanceled?: () => void;
-    onRecordingFailed?: () => void;
-    downloadStream?: boolean;
-    videoDeviceId?: string;
-    audioDeviceId?: string;
-  }) {
-    if (this.recorder) {
-      this.recorder.stop();
-    }
+  async open(id: string, allowDefault: boolean): Promise<string | undefined> {
+    const generation = ++this.generation;
+    if (this.current && this.deviceId === id) return id;
+    let selected = id;
+    let stream: MediaStream;
+    const capture = (deviceId: string) => {
+      const exact = deviceId ? { exact: deviceId } : undefined;
+      return navigator.mediaDevices.getUserMedia(this.kind === "camera" ? {
+        video: { deviceId: exact, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } },
+      } : {
+        audio: { deviceId: exact, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    };
     try {
-      this.stream = await this.getStream({ videoDeviceId, audioDeviceId });
-    } catch (e) {
-      if (e instanceof DOMException) {
-        console.warn("Permission denied: user canceled recording");
-        await onRecordingCanceled?.();
-        return false;
-      } else if (e instanceof RecordingError) {
-        e.log();
-        await onRecordingFailed?.();
-        return false;
-      } else {
-        console.error(e);
-        await onRecordingFailed?.();
-        return false;
-      }
+      stream = await capture(id);
+    } catch (error) {
+      if (generation !== this.generation) return;
+      if (!id || !allowDefault || !unavailable(error)) throw error;
+      selected = "";
+      stream = await capture(selected);
     }
-    this.recorder = new MediaRecorder(this.stream, {
-      mimeType: "video/webm;codecs=vp9,opus",
-    });
-
-    // Start recording.
-    this.recorder.start();
-    this.recorder.addEventListener("dataavailable", async (event) => {
-      if (downloadStream) {
-        let recordedBlob = event.data;
-        let url = URL.createObjectURL(recordedBlob);
-
-        let a = document.createElement("a");
-
-        a.style.display = "none";
-        a.href = url;
-        a.download = "screen-recording.webm";
-
-        document.body.appendChild(a);
-        a.click();
-
-        document.body.removeChild(a);
-
-        URL.revokeObjectURL(url);
-      }
-      onStop && (await onStop());
-    });
-    return true;
-  }
-
-  public get isRecording() {
-    return Boolean(this.recorder && this.recorder.state === "recording");
-  }
-
-  static async isCameraInUse() {
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const videoDevices = devices.filter(
-        (device) => device.kind === "videoinput"
-      );
-
-      if (videoDevices.length === 0) {
-        return false; // No camera detected
-      }
-
-      return true;
-    } catch (error: any) {
-      if (
-        error.name === "NotReadableError" ||
-        error.name === "TrackStartError"
-      ) {
-        return true; // Camera is likely in use
-      }
-      return false; // Other error, camera might not be available
+    if (generation !== this.generation) {
+      stopTracks(stream);
+      return;
     }
+    const track = stream.getTracks()[0];
+    if (!track || track.readyState !== "live") {
+      stopTracks(stream);
+      throw new Error(this.kind === "camera" ? "No live camera was found." : "No live microphone was found.");
+    }
+    stopTracks(this.stream);
+    this.stream = stream;
+    this.deviceId = selected;
+    track.addEventListener("ended", () => {
+      if (this.stream !== stream) return;
+      this.stream = undefined;
+      this.changed();
+    }, { once: true });
+    this.changed(stream);
+    return selected;
   }
 
-  static async getDevices() {
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    const videoDevices = devices.filter(
-      (device) => device.kind === "videoinput"
-    );
-    const audioDevices = devices.filter(
-      (device) => device.kind === "audioinput"
-    );
-    return { videoDevices, audioDevices };
-  }
-
-  /**
-   * For programmatically stopping the recording.
-   */
-  async stopRecording() {
-    if (!this.stream || !this.recorder) return;
-    console.log("stopping recording");
-    console.log("combined stream tracks", this.stream.getTracks());
-    this.stream.getTracks().forEach((track) => track.stop());
-    // this.micStream?.getTracks().forEach((track) => track.stop());
-    // this.recorderStream?.getTracks().forEach((track) => track.stop());
-    this.recorder.stop();
-    this.recorder = undefined;
-    // this.micStream = undefined;
-    // this.recorderStream = undefined;
+  close() {
+    this.generation++;
+    if (!this.stream) return;
+    stopTracks(this.stream);
+    this.stream = undefined;
+    this.changed();
   }
 }
